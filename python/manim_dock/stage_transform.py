@@ -383,6 +383,15 @@ def prepare_stage_source(
     return strip_other_scene_classes(transformed, scene_name)
 
 
+def _overrides_lifecycle(animation: object, base: type) -> bool:
+    """True if ``animation``'s class overrides begin/clean_up_from_scene vs ``base``."""
+    cls = type(animation)
+    return any(
+        getattr(cls, name, None) is not getattr(base, name, None)
+        for name in ("begin", "clean_up_from_scene")
+    )
+
+
 def apply_animation_end_state(animation: object, scene: object) -> None:
     """Jump a compiled animation to its end state without ``begin()`` copies."""
     try:
@@ -412,6 +421,12 @@ def apply_animation_end_state(animation: object, scene: object) -> None:
         return
 
     if isinstance(animation, AnimationGroup):
+        if _overrides_lifecycle(animation, AnimationGroup):
+            # e.g. TransformMatching*: clean_up_from_scene swaps mobjects.
+            animation.begin()
+            animation.finish()
+            animation.clean_up_from_scene(scene)  # type: ignore[attr-defined]
+            return
         for sub in animation.animations:
             apply_animation_end_state(sub, scene)
         if getattr(animation, "suspend_mobject_updating", False):
@@ -432,7 +447,9 @@ def apply_animation_end_state(animation: object, scene: object) -> None:
         for item in animation.methods:
             item.method.__func__(animation.mobject, *item.args, **item.kwargs)
         return
-    if isinstance(animation, ApplyMethod):
+    if isinstance(animation, ApplyMethod) and not _overrides_lifecycle(
+        animation, ApplyMethod
+    ):
         method = animation.method
         args = list(animation.method_args)
         if args and isinstance(args[-1], dict):
@@ -450,6 +467,14 @@ def apply_animation_end_state(animation: object, scene: object) -> None:
         return
     if isinstance(animation, (Uncreate, Unwrite)):
         scene.remove(animation.mobject)  # type: ignore[attr-defined]
+        return
+    # Transform subclasses that override begin()/clean_up_from_scene() (e.g.
+    # FadeTransform, whose .mobject is a wrapper Group) cannot use the
+    # become() shortcut: run Manim's real begin/finish/clean-up instead.
+    if isinstance(animation, Transform) and _overrides_lifecycle(animation, Transform):
+        animation.begin()
+        animation.finish()
+        animation.clean_up_from_scene(scene)  # type: ignore[attr-defined]
         return
     if isinstance(animation, Transform):
         target = animation.create_target()

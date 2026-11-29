@@ -53,6 +53,24 @@ export function writeConcatFile(
   return concatPath;
 }
 
+/** Unique name beside the script so each concat keeps prior outputs. */
+export function suggestConcatOutputName(
+  scriptDir: string,
+  now: Date = new Date()
+): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp =
+    `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
+    `_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  let name = `final_${stamp}.mp4`;
+  let n = 2;
+  while (fs.existsSync(path.join(scriptDir, name))) {
+    name = `final_${stamp}_${n}.mp4`;
+    n += 1;
+  }
+  return name;
+}
+
 export function runFfmpegConcat(
   scriptDir: string,
   concatFileName: string = "concat.txt",

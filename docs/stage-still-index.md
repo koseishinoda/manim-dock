@@ -120,7 +120,7 @@ prefix_digest(S, k) = sha256(
 ```
 
 - **`construct_prefix_through_beat_k`:** AST of `construct` (and any inlined method bodies Timeline already expands) sliced through the beat’s statement, `ast.dump`/`unparse` normalized — **not** raw file text (whitespace-only edits should not thrash).
-- **`import_fingerprint`:** hash of mtimes + paths for the scene file and local imports it loads (`shared.py`, `*_helpers.py`, …), so helper edits invalidate. Start simple: scene file + same-directory non-`media` imports referenced by `ast`; refine later with modulegraph if needed.
+- **`import_fingerprint`:** hash of mtimes + paths for same-directory modules reachable from the scene (`shared.py`, `style.py` via transitive import, `*_helpers.py`, …), so helper edits invalidate. In-process capture also **evicts** those modules from `sys.modules` before load (warm `serve` worker otherwise keeps stale helpers).
 - **`index_version`:** bump when capture semantics change (e.g. `v1`).
 
 PNG path:

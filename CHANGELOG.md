@@ -2,6 +2,12 @@
 
 Versioning follows **git tags** (`v0.2.12`, …) and [GitHub Releases](https://github.com/koseishinoda/manim-dock/releases).
 
+## 0.2.16
+
+- Stage snapshot: **`FadeTransform`** (and other `Transform`/group animations that override `begin`/`clean_up_from_scene`, e.g. `TransformMatching*`) now use Manim's real begin/finish/clean-up in the fast path — fixes `get_point_mobject not implemented for Mobject`
+- Snapshot cache fingerprint and warm-worker eviction now follow transitive same-directory imports (`v8-local-imports`)
+- **Render Concatenated Video:** write unique `final_YYYYMMDD_HHMMSS.mp4` beside the script (no longer overwrite a single `final.mp4`)
+
 ## 0.2.15
 
 - Outline: scene-row ▶ renders the **full scene** again (section ▶ stays on `next_section` rows)

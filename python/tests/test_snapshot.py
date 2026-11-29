@@ -13,6 +13,7 @@ from manim_dock.snapshot import (
     snapshot_cache_key,
 )
 from manim_dock.stage_transform import (
+    apply_animation_end_state,
     discover_focus_sections,
     elide_unfocused_section_bodies,
     resolve_stage_elide_section,
@@ -217,6 +218,54 @@ def test_cache_key_stable_and_sensitive():
     assert a != snapshot_cache_key(SAMPLE, "Other", 12, quality="l")
 
 
+def test_local_import_fingerprint_is_transitive(tmp_path: Path):
+    """style.py imported only via shared.py still affects the cache key."""
+    from manim_dock.snapshot import local_import_fingerprint
+
+    style = tmp_path / "style.py"
+    shared = tmp_path / "shared.py"
+    scene = tmp_path / "lesson.py"
+    style.write_text("MOTION = 1\n")
+    shared.write_text("from style import MOTION\n")
+    scene_src = "from shared import MOTION\n"
+    scene.write_text(scene_src)
+
+    fp1 = local_import_fingerprint(scene, scene_src)
+    assert "shared.py" in fp1
+    assert "style.py" in fp1
+
+    style.write_text("MOTION = 2\n")
+    fp2 = local_import_fingerprint(scene, scene_src)
+    assert fp1 != fp2
+    assert snapshot_cache_key(
+        scene_src, "Demo", 1, file_path=scene
+    ) != snapshot_cache_key(scene_src, "Demo", 1, file_path=scene, imports=fp1)
+
+
+def test_evict_local_project_modules_drops_stale_helpers(tmp_path: Path):
+    import sys
+
+    from manim_dock.snapshot import evict_local_project_modules
+
+    shared = tmp_path / "shared.py"
+    shared.write_text("VALUE = 1\n")
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import shared as shared_mod  # type: ignore
+
+        assert shared_mod.VALUE == 1
+        assert "shared" in sys.modules
+        removed = evict_local_project_modules(tmp_path, "from shared import VALUE\n")
+        assert "shared" in removed
+        assert "shared" not in sys.modules
+    finally:
+        sys.modules.pop("shared", None)
+        try:
+            sys.path.remove(str(tmp_path))
+        except ValueError:
+            pass
+
+
 def test_cache_key_ignores_later_scene_and_suffix_edits():
     from manim_dock.snapshot import construct_prefix_canonical
 
@@ -365,6 +414,86 @@ def test_stage_fast_play_patches_restore_or_noop():
     with stage_fast_play_patches():
         assert CairoRenderer.play is not original
     assert CairoRenderer.play is original
+
+
+def _end_state(make_anim, fast: bool):
+    """Return (src_in_scene, dst_in_scene, n_mobjects) after one play()."""
+    from manim import Scene, tempconfig
+
+    out: dict = {}
+    cfg = {
+        "dry_run": True,
+        "write_to_movie": False,
+        "disable_caching": True,
+        "verbosity": "ERROR",
+        "progress_bar": "none",
+        "preview": False,
+    }
+
+    class S(Scene):
+        def construct(self):
+            src, dst, anim = make_anim()
+            self.add(src)
+            self.play(anim(src, dst), run_time=0.1)
+            out["r"] = (
+                src in self.mobjects,
+                dst in self.mobjects,
+                len(self.mobjects),
+            )
+
+    with tempconfig(cfg):
+        if fast:
+            with stage_fast_play_patches():
+                S().render()
+        else:
+            S().render()
+    return out["r"]
+
+
+def test_fast_end_state_matches_real_manim_for_fade_transforms():
+    try:
+        from manim import (
+            Circle,
+            FadeTransform,
+            FadeTransformPieces,
+            ReplacementTransform,
+            Square,
+            Transform,
+            Triangle,
+            VGroup,
+        )
+    except ImportError:
+        return
+
+    cases = {
+        "group2->triangle": lambda a: (
+            VGroup(Square(), Circle()),
+            Triangle(),
+            a,
+        ),
+        "square->circle": lambda a: (Square(), Circle(), a),
+        "group2->group1": lambda a: (
+            VGroup(Square(), Circle()),
+            VGroup(Triangle()),
+            a,
+        ),
+    }
+    for anim in (
+        FadeTransform,
+        FadeTransformPieces,
+        ReplacementTransform,
+        Transform,
+    ):
+        for name, mk in cases.items():
+            fast = _end_state(lambda: mk(anim), True)
+            real = _end_state(lambda: mk(anim), False)
+            assert fast == real, (anim.__name__, name, fast, real)
+    # FadeTransform specifically: source gone, target in, exactly one mobject.
+    assert _end_state(lambda: cases["square->circle"](FadeTransform), True) == (
+        False,
+        True,
+        1,
+    )
 
 
 def test_discover_focus_binds_bare_focus_to_next_section():

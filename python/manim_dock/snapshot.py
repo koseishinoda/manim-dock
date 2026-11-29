@@ -28,7 +28,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any  # noqa: F401 — used by ladder still binder
 
-SNAPSHOT_VERSION = "v7-anim-strip"
+SNAPSHOT_VERSION = "v8-local-imports"
 DEFAULT_TIMEOUT = 60
 EARLY_EXIT_IMPORT = "from manim.utils.exceptions import EndSceneEarlyException"
 
@@ -179,18 +179,12 @@ def construct_prefix_canonical(
     return prefix_from_index(header, stmts, active_until_line)
 
 
-def local_import_fingerprint(file_path: str | Path | None, source: str) -> str:
-    """Hash mtimes of same-directory modules imported by ``source``."""
-    if file_path is None:
-        return "nopath"
-    path = Path(file_path)
-    cwd = path.parent if path.suffix else path
-    if not cwd.is_dir():
-        return "nodir"
+def _top_level_import_roots(source: str) -> set[str]:
+    """First segment of each top-level ``import`` / ``from`` in ``source``."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return "syntax"
+        return set()
     names: set[str] = set()
     for node in tree.body:
         if isinstance(node, ast.Import):
@@ -198,20 +192,82 @@ def local_import_fingerprint(file_path: str | Path | None, source: str) -> str:
                 names.add(alias.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom):
             if node.level and node.level > 0:
-                # relative — resolve first segment against cwd
                 if node.module:
                     names.add(node.module.split(".")[0])
             elif node.module:
                 names.add(node.module.split(".")[0])
+    return names
+
+
+def local_project_modules(cwd: Path, source: str) -> dict[str, Path]:
+    """Same-dir ``.py`` modules reachable from ``source`` (direct + transitive).
+
+    Walks local imports only (``cwd / name.py``). Used for cache fingerprints
+    and to evict stale modules from a warm ``manim_dock serve`` worker after
+    ``shared.py`` / ``style.py`` / helper edits.
+    """
+    root = Path(cwd).resolve()
+    if not root.is_dir():
+        return {}
+    found: dict[str, Path] = {}
+    pending = list(_top_level_import_roots(source))
+    seen_names: set[str] = set()
+    while pending:
+        name = pending.pop()
+        if not name or name in seen_names:
+            continue
+        seen_names.add(name)
+        candidate = root / f"{name}.py"
+        if not candidate.is_file():
+            continue
+        found[name] = candidate
+        try:
+            helper_src = candidate.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for child in _top_level_import_roots(helper_src):
+            if child not in seen_names:
+                pending.append(child)
+    return found
+
+
+def evict_local_project_modules(cwd: Path, source: str) -> list[str]:
+    """Drop local project modules from ``sys.modules`` so the next import is fresh.
+
+    Also drops already-loaded ``manim_dock_snap_*`` temp scene modules. Returns
+    the module names that were removed.
+    """
+    removed: list[str] = []
+    for name in local_project_modules(cwd, source):
+        if name in sys.modules:
+            sys.modules.pop(name, None)
+            removed.append(name)
+    for key in list(sys.modules):
+        if key.startswith("manim_dock_snap_"):
+            sys.modules.pop(key, None)
+            removed.append(key)
+    return removed
+
+
+def local_import_fingerprint(file_path: str | Path | None, source: str) -> str:
+    """Hash mtimes of same-directory modules imported by ``source`` (transitive)."""
+    if file_path is None:
+        return "nopath"
+    path = Path(file_path)
+    cwd = path.parent if path.suffix else path
+    if not cwd.is_dir():
+        return "nodir"
+    try:
+        ast.parse(source)
+    except SyntaxError:
+        return "syntax"
     parts: list[str] = []
-    for name in sorted(names):
-        candidate = cwd / f"{name}.py"
-        if candidate.is_file():
-            try:
-                st = candidate.stat()
-                parts.append(f"{candidate.name}:{st.st_mtime_ns}:{st.st_size}")
-            except OSError:
-                continue
+    for _name, candidate in sorted(local_project_modules(cwd, source).items()):
+        try:
+            st = candidate.stat()
+            parts.append(f"{candidate.name}:{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            continue
     return "|".join(parts) if parts else "nolocal"
 
 
@@ -727,6 +783,10 @@ def _capture_inprocess(
         try:
             os_chdir = __import__("os").chdir
             os_chdir(write_cwd)
+            # Warm serve workers keep ``shared`` / ``style`` / helpers in
+            # ``sys.modules``. Evict before load so helper edits are picked up
+            # (otherwise ImportError / stale stills after shared.py changes).
+            evict_local_project_modules(write_cwd, transformed)
             spec.loader.exec_module(module)
             scene_cls = getattr(module, scene_name, None)
             if scene_cls is None:

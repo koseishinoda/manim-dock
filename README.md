@@ -20,7 +20,7 @@ Requires ManimCE for Stage stills and rendering. Dock prefers the current projec
 
 **Try render preview:** Outline → **Render Scene**. Animated scenes open as video; still-only scenes (`self.add` / no `play`) open as an image. Preview uses that scene's output, not leftover media from another class.
 
-**Try concatenated final:** check scenes in Outline → **Render Concatenated Video** → pick quality. Dock re-renders those scenes, writes `concat.txt` beside the script, stitches `final.mp4` with `ffmpeg` (must be on PATH).
+**Try concatenated final:** check scenes in Outline → **Render Concatenated Video** → pick quality. Dock re-renders those scenes, writes `concat.txt` beside the script, stitches a unique `final_YYYYMMDD_HHMMSS.mp4` with `ffmpeg` (must be on PATH; prior concat outputs are kept).
 
 **Try templates:** Command **Manim Dock: Insert Template**, or copy from `templates/`, or **Scaffold Example Project**.
 

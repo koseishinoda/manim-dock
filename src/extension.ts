@@ -1,7 +1,11 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
-import { runFfmpegConcat, writeConcatFile } from "./concatRender";
+import {
+  runFfmpegConcat,
+  suggestConcatOutputName,
+  writeConcatFile,
+} from "./concatRender";
 import {
   asMethodTarget,
   asSceneTarget,
@@ -1229,7 +1233,8 @@ async function renderConcatenatedCommand(
         );
         output.appendLine(`Wrote ${concatPath}`);
 
-        const ff = await runFfmpegConcat(scriptDir);
+        const outputName = suggestConcatOutputName(scriptDir);
+        const ff = await runFfmpegConcat(scriptDir, "concat.txt", outputName);
         if (ff.log) {
           output.appendLine("\n--- ffmpeg ---");
           output.appendLine(ff.log.slice(-2000));
@@ -1241,9 +1246,9 @@ async function renderConcatenatedCommand(
           return;
         }
 
-        PreviewPanel.show(ff.outputPath, "final.mp4");
+        PreviewPanel.show(ff.outputPath, outputName);
         void vscode.window.showInformationMessage(
-          `Manim Dock: wrote final.mp4 (${scenes.length} scenes)`
+          `Manim Dock: wrote ${outputName} (${scenes.length} scenes)`
         );
         output.appendLine(`OK ${ff.outputPath}`);
       } catch (err) {

@@ -135,7 +135,14 @@ export class StageTimelinePanel {
       return;
     }
     if (filePath && cur.filePath !== filePath) {
-      return;
+      // Helper saves (shared.py / style.py / *_helpers.py) live beside the
+      // scene file. Same-directory .py edits must invalidate Stage stills.
+      if (
+        path.extname(filePath).toLowerCase() !== ".py" ||
+        path.dirname(filePath) !== path.dirname(cur.filePath)
+      ) {
+        return;
+      }
     }
     void cur.refresh();
   }
