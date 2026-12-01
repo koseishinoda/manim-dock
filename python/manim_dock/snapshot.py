@@ -28,7 +28,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any  # noqa: F401 — used by ladder still binder
 
-SNAPSHOT_VERSION = "v8-local-imports"
+SNAPSHOT_VERSION = "v9-transform-from-copy"
 DEFAULT_TIMEOUT = 60
 EARLY_EXIT_IMPORT = "from manim.utils.exceptions import EndSceneEarlyException"
 

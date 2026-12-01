@@ -412,6 +412,7 @@ def apply_animation_end_state(animation: object, scene: object) -> None:
         from manim.animation.transform import (  # type: ignore[import-not-found]
             ApplyMethod,
             Transform,
+            TransformFromCopy,
             _MethodAnimation,
         )
     except Exception:
@@ -471,7 +472,12 @@ def apply_animation_end_state(animation: object, scene: object) -> None:
     # Transform subclasses that override begin()/clean_up_from_scene() (e.g.
     # FadeTransform, whose .mobject is a wrapper Group) cannot use the
     # become() shortcut: run Manim's real begin/finish/clean-up instead.
-    if isinstance(animation, Transform) and _overrides_lifecycle(animation, Transform):
+    # TransformFromCopy runs Transform(target, source) with a reversed
+    # interpolate: the end state is the *target* untouched (and added to the
+    # scene), not the source copy — become() would erase the new mobject.
+    if isinstance(animation, TransformFromCopy) or (
+        isinstance(animation, Transform) and _overrides_lifecycle(animation, Transform)
+    ):
         animation.begin()
         animation.finish()
         animation.clean_up_from_scene(scene)  # type: ignore[attr-defined]

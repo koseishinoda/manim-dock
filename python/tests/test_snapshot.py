@@ -496,6 +496,47 @@ def test_fast_end_state_matches_real_manim_for_fade_transforms():
     )
 
 
+def test_fast_end_state_transform_from_copy_keeps_target():
+    """TransformFromCopy(src, dst): src stays, dst appears intact (reversed Transform)."""
+    try:
+        from manim import Circle, Square, TransformFromCopy
+    except ImportError:
+        return
+    import numpy as np
+    from manim import Scene, tempconfig
+
+    def run(fast: bool):
+        out: dict = {}
+
+        class S(Scene):
+            def construct(self):
+                src = Square().shift([-2, 0, 0])
+                dst = Circle().shift([2, 0, 0])
+                self.add(src)
+                self.play(TransformFromCopy(src, dst), run_time=0.1)
+                out["r"] = (
+                    src in self.mobjects,
+                    dst in self.mobjects,
+                    len(self.mobjects),
+                    np.round(dst.get_center(), 3).tolist(),
+                    len(dst.points),
+                )
+
+        cfg = {"dry_run": True, "write_to_movie": False, "disable_caching": True,
+               "verbosity": "ERROR", "progress_bar": "none", "preview": False}
+        with tempconfig(cfg):
+            if fast:
+                with stage_fast_play_patches():
+                    S().render()
+            else:
+                S().render()
+        return out["r"]
+
+    fast, real = run(True), run(False)
+    assert fast == real, (fast, real)
+    assert fast[1] is True
+
+
 def test_discover_focus_binds_bare_focus_to_next_section():
     assert discover_focus_sections(FOCUS_SAMPLE, "Demo") == frozenset({"Gamma"})
 

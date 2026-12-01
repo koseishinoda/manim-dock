@@ -2,6 +2,11 @@
 
 Versioning follows **git tags** (`v0.2.12`, …) and [GitHub Releases](https://github.com/koseishinoda/manim-dock/releases).
 
+## 0.2.17
+
+- Stage snapshot: fix **`TransformFromCopy`** fast path (was `become()`-ing the new mobject into the source copy, so parts of equations such as `L(s)` vanished from the Stage still); now uses Manim's real begin/finish/clean-up
+- Snapshot cache version bumped (`v9-transform-from-copy`) so stale stills are re-captured
+
 ## 0.2.16
 
 - Stage snapshot: **`FadeTransform`** (and other `Transform`/group animations that override `begin`/`clean_up_from_scene`, e.g. `TransformMatching*`) now use Manim's real begin/finish/clean-up in the fast path — fixes `get_point_mobject not implemented for Mobject`
