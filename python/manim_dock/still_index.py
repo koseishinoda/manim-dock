@@ -15,7 +15,6 @@ from typing import Any
 from manim_dock.snapshot import (
     SnapshotResult,
     _capture_inprocess,
-    _atomic_copy,
     _png_size,
     maybe_prune_snapshot_cache,
     touch_cached,
@@ -52,6 +51,17 @@ class IndexBeat:
     section: str
     cache_key: str
     start_line: int = 0  # 1-based start line of the statement (multi-line plays)
+    #: Index in ``SceneTimeline.events`` (stable identity across repeated lines).
+    event_index: int = -1
+    #: Method the beat is written in (``construct`` or a ``self.helper()``).
+    method: str = "construct"
+    #: ``construct`` statement (end line) that runs this beat; == source_line
+    #: for beats written directly in construct.
+    call_line: int = 0
+    m_start: int = 0  # span of the containing method
+    m_end: int = 0
+    #: n-th beat (execution order) that ends on this same ``source_line``.
+    occurrence: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -164,9 +174,9 @@ def build_index_beats(
         return cached
 
     tl = _timeline(path, scene_name, src)
-    events: list[tuple[Any, int, int, str]] = []
-    lines: list[int] = []
-    for ev in tl.events:
+    events: list[tuple[Any, int, int, str, int]] = []
+    prefix_lines: list[int] = []
+    for idx, ev in enumerate(tl.events):
         if ev.kind not in INDEXABLE_KINDS:
             continue
         start = int(ev.range.start_line or 0)
@@ -176,17 +186,24 @@ def build_index_beats(
         if start < 1:
             start = end
         section = ev.section or ""
-        events.append((ev, start, end, section))
-        lines.append(end)
+        events.append((ev, start, end, section, idx))
+        prefix_lines.append(int(ev.call_line or end))
 
-    prefixes = construct_prefix_canonical_many(src, scene_name, lines)
+    prefixes = construct_prefix_canonical_many(src, scene_name, prefix_lines)
 
     beats: list[IndexBeat] = []
-    for ev, start, end, section in events:
+    seen_lines: dict[int, int] = {}
+    for ev, start, end, section, idx in events:
+        call_line = int(ev.call_line or end)
+        occurrence = seen_lines.get(end, 0)
+        seen_lines[end] = occurrence + 1
         # Same gate as snapshot_at_line: body-elide only for focus() sections.
         elide = resolve_stage_elide_section(
-            src, scene_name, end, section_hint=section or None
+            src, scene_name, call_line, section_hint=section or None
         )
+        # Helper beats are keyed by the *construct* statement that calls the
+        # helper (everything executed before it) + the beat's own line and
+        # occurrence — never by a position inside the helper definition.
         key = snapshot_cache_key(
             src,
             scene_name,
@@ -194,8 +211,9 @@ def build_index_beats(
             quality=quality,
             file_path=path,
             stage_elide_section=elide,
-            prefix=prefixes.get(end),
+            prefix=prefixes.get(call_line),
             imports=imports,
+            occurrence=occurrence,
         )
         beats.append(
             IndexBeat(
@@ -206,6 +224,12 @@ def build_index_beats(
                 section=section,
                 cache_key=key,
                 start_line=start,
+                event_index=idx,
+                method=ev.method or "construct",
+                call_line=call_line,
+                m_start=int(ev.method_start or 0),
+                m_end=int(ev.method_end or 0),
+                occurrence=occurrence,
             )
         )
 
@@ -239,26 +263,47 @@ def _counts(beats: list[IndexBeat], cache_dir: Path) -> tuple[int, int, int | No
 def beat_for_line(beats: list[IndexBeat], line: int) -> IndexBeat | None:
     """Map editor/scrub line → index beat (aligned with ``inject_early_exit``).
 
-    Prefer the beat whose statement **contains** ``line`` (so a multi-line
-    ``self.play`` under the cursor is not mapped to the previous beat).
-    Otherwise use the last beat with ``source_line <= line``.
+    Beats are in **execution order**, which is not source-line order once
+    ``self.helper()`` methods are involved (a helper defined below
+    ``construct`` runs in the middle of it). So:
+
+    1. A beat whose statement **contains** ``line`` wins (first occurrence when
+       a helper line runs several times).
+    2. A line inside a helper method (but not on a beat): the last beat of that
+       helper's first run that ends at/before the line; before its first beat →
+       the beat executed just before the helper started.
+    3. A ``construct`` line: the last beat whose *call line* is at/before it
+       (a ``self.helper()`` call line therefore maps to the helper's last beat).
     """
     if line < 1:
         return beats[0] if beats else None
-    containing: IndexBeat | None = None
-    last_le: IndexBeat | None = None
     for b in beats:
         start = b.start_line if b.start_line > 0 else b.source_line
-        end = b.source_line
-        if start <= line <= end:
-            containing = b
-        if end <= line:
-            last_le = b
-        elif containing is None and last_le is not None and end > line:
-            # Beats are ordered by end line; once past the cursor and we already
-            # have a predecessor, further beats cannot be last_le.
-            break
-    return containing if containing is not None else last_le
+        if start <= line <= b.source_line:
+            return b
+
+    helper = [
+        b
+        for b in beats
+        if b.method != "construct" and b.m_start <= line <= b.m_end
+    ]
+    if helper:
+        first = helper[0]
+        run = [
+            b
+            for b in helper
+            if b.method == first.method and b.call_line == first.call_line
+        ]
+        done = [b for b in run if b.source_line <= line]
+        if done:
+            return done[-1]
+        return beats[first.ordinal - 1] if first.ordinal > 0 else None
+
+    best: IndexBeat | None = None
+    for b in beats:
+        if (b.call_line or b.source_line) <= line:
+            best = b
+    return best
 
 
 def still_index_status(
@@ -310,8 +355,13 @@ def still_get(
     cache_dir: str | Path | None = None,
     capture_on_miss: bool = True,
     timeout: int | None = None,
+    event_index: int | None = None,
 ) -> StillGetResult:
-    """Lookup still for cursor/scrub line; optionally capture that beat on miss."""
+    """Lookup still for cursor/scrub line; optionally capture that beat on miss.
+
+    ``event_index`` (Timeline event position) pins the exact beat when the same
+    source line runs more than once (repeated ``self.helper()`` calls).
+    """
     path = Path(file_path).resolve()
     if cache_dir is None:
         return StillGetResult(
@@ -339,7 +389,18 @@ def still_get(
         )
 
     cached_n, total, _, _ = _counts(beats, root)
-    beat = beat_for_line(beats, line)
+    beat = None
+    if event_index is not None and event_index >= 0:
+        beat = next(
+            (
+                b
+                for b in beats
+                if b.event_index == event_index and b.source_line == line
+            ),
+            None,
+        )
+    if beat is None:
+        beat = beat_for_line(beats, line)
     until = beat.source_line if beat is not None else line
 
     hit = _png_cached(root, beat.cache_key) if beat is not None else None
@@ -398,6 +459,8 @@ def still_get(
         timeout=timeout,
         # Hint for focus-aware section body elision (ignored unless focus()).
         skip_until_section=beat.section if beat and beat.section else None,
+        occurrence=beat.occurrence if beat else 0,
+        prefix_line=beat.call_line if beat and beat.call_line else None,
     )
     cached_n2, total2, _, _ = _counts(beats, root)
     return StillGetResult(
@@ -424,7 +487,8 @@ def _prepare_ladder_source(
     *,
     keep_section: str,
     until_line: int,
-    line_to_key: dict[int, str],
+    line_to_key: dict[int, Any],
+    until_occurrence: int,
     mode: str,
 ) -> str:
     """Build temp source for a one-pass ladder (``mode``: body|anims|full).
@@ -433,7 +497,7 @@ def _prepare_ladder_source(
     Elision/strip run afterward (they key off section names, not lines).
     """
     code = inject_still_saves_and_early_exit(
-        source, scene_name, line_to_key, until_line
+        source, scene_name, line_to_key, until_line, until_occurrence
     )
     if mode == "body" and keep_section:
         code = elide_unfocused_section_bodies(code, scene_name, keep_section)
@@ -461,19 +525,22 @@ def capture_section_ladder(
     path = Path(file_path).resolve()
     root = Path(cache_dir)
     root.mkdir(parents=True, exist_ok=True)
-    ordered = sorted(beats, key=lambda b: (b.source_line, b.ordinal))
+    # Execution order (ordinal), NOT source-line order: a helper method defined
+    # below ``construct`` runs mid-construct, so its lines sort after later
+    # construct lines.
+    ordered = sorted(beats, key=lambda b: b.ordinal)
     keep = ordered[0].section or ""
-    until = ordered[-1].source_line
-    # Several beats can end on the same line (``self.play(a); self.wait()``).
-    # The ladder saves once per line: capture under the first key, then alias
-    # the PNG to the rest so the section is not re-rendered by every fallback.
-    line_to_key: dict[int, str] = {}
-    line_twins: dict[int, list[str]] = {}
+    last_beat = ordered[-1]
+    until = last_beat.source_line
+    # A line that several beats end on (helper called twice, or two statements
+    # on one line) saves under the n-th key at its n-th execution.
+    by_line: dict[int, list[str]] = {}
     for b in ordered:
-        if b.source_line in line_to_key:
-            line_twins.setdefault(b.source_line, []).append(b.cache_key)
-        else:
-            line_to_key[b.source_line] = b.cache_key
+        by_line.setdefault(b.source_line, []).append(b.cache_key)
+    line_to_key: dict[int, Any] = {
+        line: (keys[0] if len(keys) == 1 else tuple(keys))
+        for line, keys in by_line.items()
+    }
     # Only body/anim strip when focus() marks this section — otherwise a
     # successful early still-save under body elision caches a preamble-only PNG.
     elide_ok = bool(
@@ -483,14 +550,14 @@ def capture_section_ladder(
         )
     )
     write_cwd = path.parent
-    last_png = root / f"{ordered[-1].cache_key}.png"
+    last_png = root / f"{last_beat.cache_key}.png"
     base = SnapshotResult(
         ok=False,
         path=str(path),
         scene=scene_name,
         active_until_line=until,
         quality=quality,
-        cache_key=ordered[-1].cache_key,
+        cache_key=last_beat.cache_key,
     )
 
     for mode in ("body", "anims", "full"):
@@ -503,6 +570,7 @@ def capture_section_ladder(
                 keep_section=keep if elide_ok else "",
                 until_line=until,
                 line_to_key=line_to_key,
+                until_occurrence=last_beat.occurrence,
                 mode=mode,
             )
         except (SyntaxError, ValueError) as exc:
@@ -521,16 +589,6 @@ def capture_section_ladder(
         )
         if result is None:
             return 0, "", "manim not available in-process"
-        for line, twins in line_twins.items():
-            primary = _png_cached(root, line_to_key[line])
-            if primary is None:
-                continue
-            for twin_key in twins:
-                if _png_cached(root, twin_key) is None:
-                    try:
-                        _atomic_copy(primary, root / f"{twin_key}.png")
-                    except OSError:
-                        pass
         built = sum(
             1 for b in ordered if _png_cached(root, b.cache_key) is not None
         )
@@ -670,6 +728,8 @@ def still_index(
                 cache_dir=root,
                 timeout=timeout,
                 skip_until_section=b.section or None,
+                occurrence=b.occurrence,
+                prefix_line=b.call_line or None,
             )
             if not snap.ok:
                 cached, total, next_ord, section = _counts(beats, root)

@@ -149,6 +149,11 @@ export interface TimelineEvent {
   section?: string;
   /** Binding names inside Write/FadeIn/… args when statically recoverable. */
   targets?: string[];
+  /** construct statement (end line) that runs this beat; helper beats → call line. */
+  call_line?: number;
+  /** Span of the method containing this beat (helper-aware line lookup). */
+  method_start?: number;
+  method_end?: number;
 }
 
 export interface SceneTimeline {
@@ -927,7 +932,8 @@ export class SidecarClient {
     cacheDir: string,
     quality: string = "l",
     timeoutSec: number = 90,
-    captureOnMiss: boolean = true
+    captureOnMiss: boolean = true,
+    eventIndex?: number
   ): Promise<StillGetResult> {
     const hostTimeoutMs = Math.max(15_000, (timeoutSec + 15) * 1000);
     return this.callWorker<StillGetResult>(
@@ -941,6 +947,7 @@ export class SidecarClient {
         timeout: timeoutSec,
         cache_dir: cacheDir,
         capture_on_miss: captureOnMiss,
+        event_index: eventIndex ?? null,
       },
       hostTimeoutMs
     );

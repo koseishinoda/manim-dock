@@ -2,6 +2,17 @@
 
 Versioning follows **git tags** (`v0.2.12`, …) and [GitHub Releases](https://github.com/koseishinoda/manim-dock/releases).
 
+## 0.2.19
+
+Stage/Timeline with helper methods defined **outside `construct`** (`self.helper()` in the scene class or an in-file base class):
+
+- Fix Stage stopping/blanking on helper beats: still-saves and early-exit now work **inside helper methods**, not only `construct` (cursor/scrub on a helper line used to inject the exit at the top of `construct` → empty still)
+- Beats are handled in **execution order**, not source-line order (a helper defined below `construct` used to break the ladder `until` line, the cursor→beat lookup and section detection)
+- A helper called several times no longer shares one still: beats get an **occurrence** (n-th run of that line) in the cache key; the ladder saves under the n-th key; Stage passes the exact timeline event so scrubbing a repeated helper line shows the right call
+- Helper beats are keyed by the `construct` call statement (everything executed before it), so edits after the call do not invalidate earlier stills
+- Timeline expands helpers inherited from in-file base classes; events carry `call_line` and method span (used by Python and the extension's cursor→beat mapping)
+- Snapshot cache version `v11-helper-beats`
+
 ## 0.2.18
 
 Hardening pass (bugs, correctness, performance):

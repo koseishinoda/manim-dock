@@ -215,24 +215,31 @@ export class StageTimelinePanel {
     });
   }
 
-  private activeUntilLineAt(time: number): number | undefined {
+  /** Timeline event under the scrub time (index = position in ``events``). */
+  private activeEventAt(
+    time: number
+  ): { ev: TimelineEvent; index: number } | undefined {
     const events = this.timeline?.events ?? [];
-    let covering: TimelineEvent | undefined;
-    let lastStarted: TimelineEvent | undefined;
-    for (const ev of events) {
+    let covering: { ev: TimelineEvent; index: number } | undefined;
+    let lastStarted: { ev: TimelineEvent; index: number } | undefined;
+    events.forEach((ev, index) => {
       if (ev.kind === "next_section") {
-        continue;
+        return;
       }
       const start = ev.start ?? 0;
       const end = start + (ev.duration ?? 0);
       if (time >= start && time <= end + 1e-9) {
-        covering = ev;
+        covering = { ev, index };
       }
       if (time >= start) {
-        lastStarted = ev;
+        lastStarted = { ev, index };
       }
-    }
-    const pick = covering ?? lastStarted;
+    });
+    return covering ?? lastStarted;
+  }
+
+  private activeUntilLineAt(time: number): number | undefined {
+    const pick = this.activeEventAt(time)?.ev;
     if (!pick) {
       return undefined;
     }
@@ -245,13 +252,16 @@ export class StageTimelinePanel {
     }
     this.lastScrubTime = time;
     // No beat yet (t=0 before first play) → line 0.
-    const activeUntilLine = this.activeUntilLineAt(time) ?? 0;
+    const active = this.activeEventAt(time);
+    const activeUntilLine =
+      (active?.ev.range.end_line || active?.ev.range.start_line) ?? 0;
     void this.panel.webview.postMessage({
       type: "scrub",
       time,
       activeUntilLine,
     });
-    this.scheduleSnapshot(activeUntilLine);
+    // The event index disambiguates a helper line that runs more than once.
+    this.scheduleSnapshot(activeUntilLine, active?.index);
   }
 
   /** Prefer an editor already showing this file (Outline reveal). */
@@ -299,36 +309,65 @@ export class StageTimelinePanel {
   }
 
   /**
+   * Beat for a 1-based source line — mirror of Python ``beat_for_line``.
+   * Beats are in execution order, which is not line order once ``self.helper()``
+   * methods run (a helper defined below ``construct`` runs mid-construct).
+   */
+  private eventForLine(line: number): TimelineEvent | undefined {
+    const evs = (this.timeline?.events ?? []).filter(
+      (ev) =>
+        (ev.kind === "next_section" ||
+          ev.kind === "play" ||
+          ev.kind === "wait" ||
+          ev.kind === "add") &&
+        ((ev.range?.start_line ?? 0) > 0 || (ev.range?.end_line ?? 0) > 0)
+    );
+    const endOf = (ev: TimelineEvent): number =>
+      ev.range?.end_line ?? ev.range?.start_line ?? 0;
+    const startOf = (ev: TimelineEvent): number =>
+      ev.range?.start_line || endOf(ev);
+    if (line < 1) {
+      return evs[0];
+    }
+    for (const ev of evs) {
+      if (line >= startOf(ev) && line <= endOf(ev)) {
+        return ev;
+      }
+    }
+    const inHelper = evs.filter(
+      (ev) =>
+        ev.method !== "construct" &&
+        (ev.method_start ?? 0) <= line &&
+        line <= (ev.method_end ?? 0)
+    );
+    if (inHelper.length > 0) {
+      const first = inHelper[0];
+      const run = inHelper.filter(
+        (ev) => ev.method === first.method && ev.call_line === first.call_line
+      );
+      const done = run.filter((ev) => endOf(ev) <= line);
+      if (done.length > 0) {
+        return done[done.length - 1];
+      }
+      const at = evs.indexOf(first);
+      return at > 0 ? evs[at - 1] : undefined;
+    }
+    let best: TimelineEvent | undefined;
+    for (const ev of evs) {
+      if ((ev.call_line || endOf(ev)) <= line) {
+        best = ev;
+      }
+    }
+    return best;
+  }
+
+  /**
    * Timeline time for a 1-based source line (section / play / wait / add).
    * Same rule as Python ``beat_for_line``: containing statement, else last
    * finished beat — never jump ahead to the next play just because it is nearer.
    */
   private timeAtSourceLine(line: number): number | undefined {
-    const events = this.timeline?.events ?? [];
-    let containing: TimelineEvent | undefined;
-    let lastLe: TimelineEvent | undefined;
-    for (const ev of events) {
-      if (
-        ev.kind !== "next_section" &&
-        ev.kind !== "play" &&
-        ev.kind !== "wait" &&
-        ev.kind !== "add"
-      ) {
-        continue;
-      }
-      const startLine = ev.range?.start_line ?? 0;
-      const endLine = ev.range?.end_line ?? startLine;
-      if (!startLine && !endLine) {
-        continue;
-      }
-      if (line >= startLine && line <= endLine) {
-        containing = ev;
-      }
-      if (endLine <= line) {
-        lastLe = ev;
-      }
-    }
-    const pick = containing ?? lastLe;
+    const pick = this.eventForLine(line);
     if (!pick) {
       return undefined;
     }
@@ -371,18 +410,9 @@ export class StageTimelinePanel {
       }
       return section || undefined;
     }
-    let section = "";
-    for (const ev of events) {
-      const start = ev.range?.start_line ?? 0;
-      if (!start || start > line) {
-        continue;
-      }
-      if (ev.kind === "next_section") {
-        section = (ev.section || ev.label || section).trim();
-      } else if (ev.section) {
-        section = ev.section;
-      }
-    }
+    // Same beat the Stage still comes from (helper-aware, execution order).
+    const picked = this.eventForLine(line);
+    const section = (picked?.section || "").trim();
     return section || undefined;
   }
 
@@ -527,7 +557,7 @@ export class StageTimelinePanel {
     }
   }
 
-  private scheduleSnapshot(activeUntilLine: number): void {
+  private scheduleSnapshot(activeUntilLine: number, eventIndex?: number): void {
     if (this.snapshotAvailable === false) {
       void this.panel.webview.postMessage({
         type: "snapshot",
@@ -551,7 +581,7 @@ export class StageTimelinePanel {
     });
     this.snapshotTimer = setTimeout(() => {
       this.snapshotTimer = undefined;
-      void this.fetchSnapshot(generation, activeUntilLine);
+      void this.fetchSnapshot(generation, activeUntilLine, eventIndex);
     }, 180);
   }
 
@@ -567,7 +597,8 @@ export class StageTimelinePanel {
 
   private async fetchSnapshot(
     generation: number,
-    activeUntilLine: number
+    activeUntilLine: number,
+    eventIndex?: number
   ): Promise<void> {
     if (!this.filePath || !this.sceneName) {
       return;
@@ -596,7 +627,8 @@ export class StageTimelinePanel {
         cacheDir,
         "l",
         120,
-        false
+        false,
+        eventIndex
       );
       if (generation !== this.snapshotGeneration) {
         this.output.appendLine(
@@ -605,7 +637,10 @@ export class StageTimelinePanel {
         return;
       }
       if ((!result.ok || !result.png_path) && generation === this.snapshotGeneration) {
-        const prefer = this.sectionAtLine(activeUntilLine);
+        const prefer =
+          (eventIndex != null
+            ? this.timeline?.events[eventIndex]?.section?.trim()
+            : undefined) || this.sectionAtLine(activeUntilLine);
         this.output.appendLine(
           `[stage-snapshot] miss → section ladder` +
             (prefer ? ` section=${prefer}` : "")
@@ -642,7 +677,8 @@ export class StageTimelinePanel {
           cacheDir,
           "l",
           120,
-          true
+          true,
+          eventIndex
         );
       }
       if (generation !== this.snapshotGeneration) {

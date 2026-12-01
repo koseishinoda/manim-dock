@@ -36,6 +36,13 @@ class TimelineEvent:
     note: str = ""
     section: str = ""  # enclosing next_section label; "" before first section
     targets: list[str] = field(default_factory=list)
+    #: End line of the ``construct`` statement that (transitively) runs this
+    #: beat. Equals ``range.end_line`` for beats written directly in construct;
+    #: for beats inside a ``self.helper()`` method it is the helper *call* line.
+    call_line: int = 0
+    #: Source span of the method that contains this beat (helper-aware lookup).
+    method_start: int = 0
+    method_end: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -51,6 +58,9 @@ class TimelineEvent:
             "note": self.note,
             "section": self.section,
             "targets": list(self.targets),
+            "call_line": self.call_line,
+            "method_start": self.method_start,
+            "method_end": self.method_end,
         }
 
 
@@ -306,8 +316,25 @@ def add_call_label(call: ast.Call) -> tuple[list[str], str]:
 
 def _methods_by_name(
     class_def: ast.ClassDef,
+    classes: dict[str, ast.ClassDef] | None = None,
+    _seen: set[str] | None = None,
 ) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    """Methods of ``class_def`` plus those inherited from in-file base classes.
+
+    Subclass definitions override base ones (so ``self.helper()`` resolves like
+    Python's MRO for the common single-inheritance case).
+    """
     out: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    seen = _seen if _seen is not None else set()
+    seen.add(class_def.name)
+    if classes:
+        for base in class_def.bases:
+            if (
+                isinstance(base, ast.Name)
+                and base.id in classes
+                and base.id not in seen
+            ):
+                out.update(_methods_by_name(classes[base.id], classes, seen))
     for node in class_def.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             out[node.name] = node
@@ -355,6 +382,7 @@ def _expand_method(
     counter: list[int],
     stack: set[str],
     current_section: list[str],
+    root_line: int | None = None,
 ) -> float:
     if method_name in stack:
         return t
@@ -362,6 +390,8 @@ def _expand_method(
     if fn is None:
         return t
     stack.add(method_name)
+    m_start = int(getattr(fn, "lineno", 0) or 0)
+    m_end = int(getattr(fn, "end_lineno", None) or m_start)
     try:
         for call in _collect_calls_in_order(fn):
             name = _call_name(call)
@@ -371,6 +401,9 @@ def _expand_method(
                 counter[0] += 1
                 eid = f"e{counter[0]}"
                 rng = _line_range(call)
+                call_line = root_line if root_line is not None else (
+                    rng.end_line or rng.start_line
+                )
                 if name == "next_section":
                     label = _section_label(call)
                     current_section[0] = label
@@ -387,6 +420,9 @@ def _expand_method(
                             duration_source="n/a",
                             note="section marker",
                             section=label,
+                            call_line=call_line,
+                            method_start=m_start,
+                            method_end=m_end,
                         )
                     )
                 elif name == "wait":
@@ -409,6 +445,9 @@ def _expand_method(
                             duration_source=source,
                             note=note,
                             section=current_section[0],
+                            call_line=call_line,
+                            method_start=m_start,
+                            method_end=m_end,
                         )
                     )
                     t += dur
@@ -428,6 +467,9 @@ def _expand_method(
                             note="static add — Stage scrub only; not timed",
                             section=current_section[0],
                             targets=targets,
+                            call_line=call_line,
+                            method_start=m_start,
+                            method_end=m_end,
                         )
                     )
                     t += ADD_BEAT_DURATION
@@ -448,6 +490,9 @@ def _expand_method(
                             note=note,
                             section=current_section[0],
                             targets=targets,
+                            call_line=call_line,
+                            method_start=m_start,
+                            method_end=m_end,
                         )
                     )
                     t += dur
@@ -462,6 +507,9 @@ def _expand_method(
                     counter,
                     stack,
                     current_section,
+                    root_line=root_line
+                    if root_line is not None
+                    else (_line_range(call).end_line or _line_range(call).start_line),
                 )
     finally:
         stack.discard(method_name)
@@ -486,7 +534,8 @@ def parse_scene_timeline(source: str, path: str, scene_name: str) -> SceneTimeli
         return result
 
     constants = _module_constants(tree)
-    methods = _methods_by_name(scene_cls)
+    classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+    methods = _methods_by_name(scene_cls, classes)
     if "construct" not in methods:
         result.errors.append("Scene has no construct() method")
         return result

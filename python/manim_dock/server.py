@@ -193,6 +193,7 @@ def _handle(method: str, params: dict[str, Any]) -> Any:
         source = params.get("source")
         timeout = params.get("timeout")
         capture = params.get("capture_on_miss")
+        event_index = params.get("event_index")
         return still_get(
             path,
             str(scene),
@@ -202,6 +203,7 @@ def _handle(method: str, params: dict[str, Any]) -> Any:
             cache_dir=str(cache_dir),
             capture_on_miss=True if capture is None else bool(capture),
             timeout=int(timeout) if timeout is not None else None,
+            event_index=int(event_index) if event_index is not None else None,
         ).to_dict()
     if method == "still_index":
         path = params.get("path")

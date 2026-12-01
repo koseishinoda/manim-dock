@@ -30,7 +30,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any  # noqa: F401 — used by ladder still binder
 
-SNAPSHOT_VERSION = "v10-hardening"
+SNAPSHOT_VERSION = "v11-helper-beats"
 DEFAULT_TIMEOUT = 60
 EARLY_EXIT_IMPORT = "from manim.utils.exceptions import EndSceneEarlyException"
 
@@ -329,8 +329,13 @@ def snapshot_cache_key(
     stage_elide_section: str | None = None,
     prefix: str | None = None,
     imports: str | None = None,
+    occurrence: int = 0,
 ) -> str:
-    """Content-addressed key for a Stage still (prefix digest, not whole file)."""
+    """Content-addressed key for a Stage still (prefix digest, not whole file).
+
+    ``occurrence`` distinguishes the n-th time the same source line runs (a
+    ``self.helper()`` method called twice shares its lines).
+    """
     prefix_val = (
         prefix
         if prefix is not None
@@ -350,6 +355,7 @@ def snapshot_cache_key(
             prefix_val,
             imports_val,
             f"elide:{stage_elide_section}" if stage_elide_section else "elide:",
+            f"occ:{occurrence}",
         ]
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -572,6 +578,69 @@ def _find_construct(
     return None
 
 
+def _scene_function_defs(
+    tree: ast.Module, scene_name: str | None
+) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    """``construct`` plus helper methods of the scene class and its in-file bases.
+
+    Beats inside ``self.helper()`` methods need still-saves / early exit there
+    too, not only in ``construct``.
+    """
+    if not scene_name:
+        return []
+    classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+    order: list[ast.ClassDef] = []
+    pending = [scene_name]
+    seen: set[str] = set()
+    while pending:
+        name = pending.pop()
+        node = classes.get(name)
+        if node is None or name in seen:
+            continue
+        seen.add(name)
+        order.append(node)
+        for base in node.bases:
+            for sub in ast.walk(base):
+                if isinstance(sub, ast.Name) and sub.id in classes:
+                    pending.append(sub.id)
+    out: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    for cls in order:
+        for item in cls.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                out.append(item)
+    return out
+
+
+def _find_target_function(
+    tree: ast.Module, until_line: int, scene_name: str | None
+) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    """Function whose body holds ``until_line`` (helper method or ``construct``)."""
+    best: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    for fn in _scene_function_defs(tree, scene_name):
+        if fn.lineno <= until_line <= _stmt_end_line(fn):
+            if best is None or (fn.lineno >= best.lineno):
+                best = fn
+    if best is not None:
+        return best
+    return _find_construct(tree, until_line, scene_name)
+
+
+def _exit_stmts(occurrence: int, in_helper: bool) -> list[ast.stmt]:
+    """``raise EndSceneEarlyException()``; helpers run many times → count hits."""
+    if occurrence > 0 and in_helper:
+        code = (
+            "self._manim_dock_hits = getattr(self, '_manim_dock_hits', 0) + 1\n"
+            f"if self._manim_dock_hits > {int(occurrence)}:\n"
+            "    raise EndSceneEarlyException()"
+        )
+    else:
+        code = "raise EndSceneEarlyException()"
+    stmts = ast.parse(code).body
+    for stmt in stmts:
+        ast.fix_missing_locations(stmt)
+    return stmts
+
+
 def _find_anchor_in_construct(
     construct: ast.FunctionDef | ast.AsyncFunctionDef, until_line: int
 ) -> tuple[list[ast.stmt], int] | None:
@@ -643,13 +712,18 @@ def _find_anchor_in_construct(
 def inject_still_saves_and_early_exit(
     source: str,
     scene_name: str,
-    line_to_key: dict[int, str],
+    line_to_key: dict[int, Any],
     until_line: int,
+    until_occurrence: int = 0,
 ) -> str:
     """One AST pass: still-saves after beat lines, then early-exit after ``until_line``.
 
     Must not unparse between save injection and early-exit — line numbers have to
     stay aligned with Timeline beat ``source_line`` values.
+
+    Saves are injected in ``construct`` **and** in helper methods of the scene
+    class (``self.helper()`` beats). A ``line_to_key`` value may be a tuple of
+    keys: the n-th execution of that line saves under the n-th key.
     """
     tree = ast.parse(source)
     if not isinstance(tree, ast.Module):
@@ -658,10 +732,7 @@ def inject_still_saves_and_early_exit(
     if construct is None:
         raise ValueError(f"no construct() found for scene {scene_name}")
 
-    raise_stmt = ast.parse("raise EndSceneEarlyException()").body[0]
-    ast.fix_missing_locations(raise_stmt)
-
-    def save_stmt(key: str) -> ast.stmt:
+    def save_stmt(key: Any) -> ast.stmt:
         stmt = ast.parse(f"self._manim_dock_still({key!r})").body[0]
         ast.fix_missing_locations(stmt)
         return stmt
@@ -687,14 +758,22 @@ def inject_still_saves_and_early_exit(
                     handler.body = patch_body(handler.body)
         return out
 
-    construct.body = patch_body(list(construct.body))
+    functions = _scene_function_defs(tree, scene_name)
+    if construct not in functions:
+        functions.append(construct)
+    for fn in functions:
+        fn.body = patch_body(list(fn.body))
+
+    target = _find_target_function(tree, until_line, scene_name) or construct
+    in_helper = target is not construct
+    raise_stmts = _exit_stmts(until_occurrence, in_helper)
 
     if until_line < 1:
-        construct.body.insert(0, raise_stmt)
+        construct.body[0:0] = _exit_stmts(0, False)
     else:
-        anchor = _find_anchor_in_construct(construct, until_line)
+        anchor = _find_anchor_in_construct(target, until_line)
         if anchor is None:
-            construct.body.insert(0, raise_stmt)
+            target.body[0:0] = raise_stmts
         else:
             body, idx = anchor
             # Place exit after the beat save (save was inserted at idx+1).
@@ -708,7 +787,7 @@ def inject_still_saves_and_early_exit(
                     and nxt.value.func.attr == "_manim_dock_still"
                 ):
                     insert_at += 1
-            body.insert(insert_at, raise_stmt)
+            body[insert_at:insert_at] = raise_stmts
 
     _ensure_early_exit_import(tree)
     ast.fix_missing_locations(tree)
@@ -758,12 +837,18 @@ def inject_still_saves(
 
 
 def inject_early_exit(
-    source: str, until_line: int, scene_name: str | None = None
+    source: str,
+    until_line: int,
+    scene_name: str | None = None,
+    occurrence: int = 0,
 ) -> str:
     """Return source that raises ``EndSceneEarlyException`` after the cursor stmt.
 
-    The raise is **always** placed inside a ``construct()`` body so Manim can
-    catch it while rendering. Module- / class-scope injection is never used.
+    The raise is **always** placed inside a method body (``construct`` or, when
+    ``until_line`` sits in a ``self.helper()`` method of the scene, that helper)
+    so Manim can catch it while rendering. Module- / class-scope injection is
+    never used. In a helper that runs several times, ``occurrence`` selects the
+    n-th run (0-based).
 
     When ``until_line`` falls inside a (possibly multi-line) statement, that
     whole statement runs first — Stage shows the still *after* the command.
@@ -801,13 +886,19 @@ def inject_early_exit(
                 f"no construct() found for line {until_line}"
                 + (f" / scene {scene_name}" if scene_name else "")
             )
-        anchor = _find_anchor_in_construct(construct, until_line)
+        target = (
+            _find_target_function(tree, until_line, scene_name) or construct
+            if scene_name
+            else construct
+        )
+        raise_stmts = _exit_stmts(occurrence, target is not construct)
+        anchor = _find_anchor_in_construct(target, until_line)
         if anchor is None:
             # Class attribute / docstring / above construct body → start of construct.
-            construct.body.insert(0, raise_stmt)
+            target.body[0:0] = raise_stmts
         else:
             body, idx = anchor
-            body.insert(idx + 1, raise_stmt)
+            body[idx + 1 : idx + 1] = raise_stmts
 
     _ensure_early_exit_import(tree)
     ast.fix_missing_locations(tree)
@@ -847,12 +938,31 @@ def _finish_cached_png(
     return base
 
 
+def resolve_ladder_key(scene: Any, key: Any) -> str | None:
+    """Key for this execution of an injected save.
+
+    A tuple means the same source line runs several times (helper called
+    repeatedly, or two statements on one line): the n-th execution saves under
+    the n-th key; extra executions (e.g. loops) are ignored.
+    """
+    if not isinstance(key, (tuple, list)):
+        return key
+    counts = scene.__dict__.setdefault("_manim_dock_still_counts", {})
+    n = counts.get(tuple(key), 0)
+    counts[tuple(key)] = n + 1
+    return key[n] if n < len(key) else None
+
+
 def _bind_ladder_still_saver(scene_cls: type, cache_dir: Path) -> None:
     """Attach ``_manim_dock_still`` used by ladder still injection."""
 
     cache_root = Path(cache_dir)
 
-    def _manim_dock_still(self: Any, key: str) -> None:
+    def _manim_dock_still(self: Any, key: Any) -> None:
+        resolved = resolve_ladder_key(self, key)
+        if resolved is None:
+            return
+        key = resolved
         dest = cache_root / f"{key}.png"
         try:
             # ``stage_fast_play_patches`` advances mobject state without painting.
@@ -1092,7 +1202,15 @@ def snapshot_at_line(
     manim_cmd: list[str] | None = None,
     prefer_inprocess: bool = True,
     skip_until_section: str | None = None,
+    occurrence: int = 0,
+    prefix_line: int | None = None,
 ) -> SnapshotResult:
+    """Capture (or look up) the Stage still after ``active_until_line``.
+
+    ``occurrence`` / ``prefix_line`` identify a beat inside a ``self.helper()``
+    method: the n-th run of that line, keyed by the ``construct`` statement that
+    called the helper (``prefix_line``) so Stage and the index share PNGs.
+    """
     path = Path(file_path).resolve()
     cwd = path.parent if path.is_file() else Path.cwd()
 
@@ -1127,17 +1245,28 @@ def snapshot_at_line(
     elide_section = resolve_stage_elide_section(
         source,
         scene_name,
-        active_until_line,
+        prefix_line or active_until_line,
         section_hint=skip_until_section,
     )
-    key = snapshot_cache_key(
-        source,
-        scene_name,
-        active_until_line,
-        quality=quality,
-        file_path=path,
-        stage_elide_section=elide_section,
+    prefix_for_key = construct_prefix_canonical(
+        source, scene_name, prefix_line or active_until_line
     )
+    imports_for_key = local_import_fingerprint(path, source)
+
+    def _key(elide: str | None) -> str:
+        return snapshot_cache_key(
+            source,
+            scene_name,
+            active_until_line,
+            quality=quality,
+            file_path=path,
+            stage_elide_section=elide,
+            prefix=prefix_for_key,
+            imports=imports_for_key,
+            occurrence=occurrence,
+        )
+
+    key = _key(elide_section)
     cache_root = Path(cache_dir) if cache_dir else _default_cache_dir()
     cache_root.mkdir(parents=True, exist_ok=True)
     maybe_prune_snapshot_cache(cache_root)
@@ -1169,7 +1298,7 @@ def snapshot_at_line(
             scene_name,
             active_until_line,
             inject_early_exit=lambda src, line: inject_early_exit(
-                src, line, scene_name=scene_name
+                src, line, scene_name=scene_name, occurrence=occurrence
             ),
             elide_section=elide_section,
         )
@@ -1232,21 +1361,14 @@ def snapshot_at_line(
 
     try:
         anim = inject_early_exit(
-            source, active_until_line, scene_name=scene_name
+            source, active_until_line, scene_name=scene_name, occurrence=occurrence
         )
         anim = strip_prior_section_animations(anim, scene_name, elide_section)
         anim = strip_other_scene_classes(anim, scene_name)
     except (SyntaxError, ValueError):
         anim = None
     if anim is not None:
-        anim_key = snapshot_cache_key(
-            source,
-            scene_name,
-            active_until_line,
-            quality=quality,
-            file_path=path,
-            stage_elide_section=f"anims:{elide_section}",
-        )
+        anim_key = _key(f"anims:{elide_section}")
         anim_png = cache_root / f"{anim_key}.png"
         base.cache_key = key
         base.error = None
@@ -1265,19 +1387,12 @@ def snapshot_at_line(
 
     try:
         fallback = inject_early_exit(
-            source, active_until_line, scene_name=scene_name
+            source, active_until_line, scene_name=scene_name, occurrence=occurrence
         )
         fallback = strip_other_scene_classes(fallback, scene_name)
     except (SyntaxError, ValueError):
         return result
-    fb_key = snapshot_cache_key(
-        source,
-        scene_name,
-        active_until_line,
-        quality=quality,
-        file_path=path,
-        stage_elide_section=None,
-    )
+    fb_key = _key(None)
     fb_png = cache_root / f"{fb_key}.png"
     base.cache_key = key
     base.error = None
