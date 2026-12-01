@@ -1,4 +1,5 @@
 import { spawn } from "child_process";
+import { StringDecoder } from "string_decoder";
 import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
@@ -457,13 +458,14 @@ function runPythonJson<T>(
           }, options.timeoutMs)
         : undefined;
 
-    child.stdout.on("data", (chunk: Buffer) => {
-      const text = chunk.toString();
+    // setEncoding keeps multi-byte characters intact across chunk boundaries.
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (text: string) => {
       stdout += text;
       options?.onLog?.(text);
     });
-    child.stderr.on("data", (chunk: Buffer) => {
-      const text = chunk.toString();
+    child.stderr.on("data", (text: string) => {
       stderr += text;
       options?.onLog?.(text);
     });
@@ -682,6 +684,10 @@ print(json.dumps(propose_extract_method(
 class PersistentSidecarSession {
   private child: ReturnType<typeof spawn> | undefined;
   private stdoutBuf = "";
+  // Chunk boundaries can split a multi-byte UTF-8 character (non-ASCII paths,
+  // labels); decoding per chunk corrupts the JSON line and the RPC then hangs
+  // until its timeout.
+  private stdoutDecoder = new StringDecoder("utf8");
   private nextId = 1;
   private readonly pending = new Map<
     number,
@@ -733,6 +739,8 @@ class PersistentSidecarSession {
         }
       );
       this.child = child;
+      this.stdoutDecoder = new StringDecoder("utf8");
+      this.stdoutBuf = "";
       let settled = false;
 
       const fail = (err: Error): void => {
@@ -745,8 +753,12 @@ class PersistentSidecarSession {
       };
 
       child.stdout?.on("data", (chunk: Buffer) => {
-        this.stdoutBuf += chunk.toString();
+        this.stdoutBuf += this.stdoutDecoder.write(chunk);
         this.drainStdout();
+      });
+      // EPIPE when the worker died between requests must not crash the host.
+      child.stdin?.on("error", (err) => {
+        fail(err instanceof Error ? err : new Error(String(err)));
       });
       child.stderr?.on("data", (_chunk: Buffer) => {
         // Worker progress / Manim noise — ignore for RPC framing.
@@ -848,6 +860,10 @@ class PersistentSidecarSession {
     this.failAll(new Error("sidecar worker disposed"));
     if (this.child) {
       this.child.removeAllListeners();
+      // removeAllListeners drops the 'error' handler too; an unhandled 'error'
+      // event (kill failure, EPIPE on stdin) would throw in the extension host.
+      this.child.on("error", () => undefined);
+      this.child.stdin?.on("error", () => undefined);
       this.child.kill("SIGTERM");
       this.child = undefined;
     }

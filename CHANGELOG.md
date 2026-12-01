@@ -2,6 +2,21 @@
 
 Versioning follows **git tags** (`v0.2.12`, …) and [GitHub Releases](https://github.com/koseishinoda/manim-dock/releases).
 
+## 0.2.18
+
+Hardening pass (bugs, correctness, performance):
+
+- **Stage end-state fast path:** `Uncreate`, `Unwrite`, `Create/Write(remover=True)` and `FocusOn` now remove their mobject (were left on screen); `Succession`/`Circumscribe` no longer crash (`_setup_scene` before `begin`); `CyclicReplace`/`Swap` and other group transforms fall back to Manim's real lifecycle; `dt`-driven updaters now advance by the play's duration
+- **Shared still cache no longer wiped:** completing one scene's index used to delete every other scene's/file's stills (the cache dir is global). Replaced by LRU pruning (768 MB / 30 days, rate-limited, stray temp sweep)
+- **Stale stills after helper edits:** memoized beat keys now include the local-import fingerprint (editing `shared.py` with an unchanged scene file reused old PNGs); helper-module discovery is memoized and `stat`-revalidated (fewer parses per cursor move)
+- **Cache keys:** prefix digest now covers helper classes, the scene class's bases/decorators
+- **Sibling-scene strip** keeps in-file base classes of the Stage scene (was `NameError` for `class Base(Scene)` / `class SceneN(Base)`)
+- Atomic PNG writes (no half-written stills observed), no leftover `.inproc_*` scratch dirs, no stale PNG pickup between captures
+- Warm worker: module-level `print` in user code can no longer corrupt the RPC stream; `sys.exit()` in a scene no longer kills the worker; an error reply no longer carries a previous request's id
+- Extension host: UTF-8 characters split across stdout chunks no longer break worker/one-shot JSON (non-ASCII paths/labels); EPIPE on worker stdin cannot crash the host
+- Section ladder: beats ending on the same line share one capture instead of triggering all fallback renders
+- Snapshot cache version `v10-hardening` (stale stills re-captured)
+
 ## 0.2.17
 
 - Stage snapshot: fix **`TransformFromCopy`** fast path (was `become()`-ing the new mobject into the source copy, so parts of equations such as `L(s)` vanished from the Stage still); now uses Manim's real begin/finish/clean-up

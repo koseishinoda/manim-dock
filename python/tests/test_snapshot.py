@@ -537,6 +537,81 @@ def test_fast_end_state_transform_from_copy_keeps_target():
     assert fast[1] is True
 
 
+def test_fast_end_state_matches_real_manim_for_removers_and_groups():
+    """Uncreate/Unwrite/remover=True/FocusOn/Succession/Swap end states match Manim."""
+    try:
+        import manim as m
+    except ImportError:
+        return
+    import numpy as np
+    from manim import Scene, tempconfig
+
+    cases = {
+        "uncreate": lambda a, b: m.Uncreate(a),
+        "unwrite": lambda a, b: m.Unwrite(a),
+        "create_remover": lambda a, b: m.Create(a, remover=True),
+        "write_reverse_remover": lambda a, b: m.Write(a, reverse=True, remover=True),
+        "fadeout": lambda a, b: m.FadeOut(a, shift=m.UP),
+        "focus_on": lambda a, b: m.FocusOn(a),
+        "circumscribe": lambda a, b: m.Circumscribe(a),
+        "succession": lambda a, b: m.Succession(a.animate.shift(m.UP), m.FadeIn(b)),
+        "swap": lambda a, b: m.Swap(a, b),
+        "cyclic": lambda a, b: m.CyclicReplace(a, b),
+        "group_animate": lambda a, b: m.VGroup(a, b).animate.arrange(m.DOWN),
+    }
+
+    def run(make, fast):
+        out: dict = {}
+
+        class S(Scene):
+            def construct(self):
+                a = m.Square().shift(m.LEFT * 2)
+                b = m.Circle().shift(m.RIGHT * 2)
+                self.add(a)
+                self.play(make(a, b), run_time=0.2)
+                out["r"] = [
+                    (type(x).__name__, np.round(x.get_center(), 2).tolist())
+                    for x in self.mobjects
+                ]
+
+        cfg = {"dry_run": True, "write_to_movie": False, "disable_caching": True,
+               "verbosity": "ERROR", "progress_bar": "none", "preview": False}
+        with tempconfig(cfg):
+            if fast:
+                with stage_fast_play_patches():
+                    S().render()
+            else:
+                S().render()
+        return out["r"]
+
+    for name, factory in cases.items():
+        assert run(factory, True) == run(factory, False), name
+
+
+def test_fast_updaters_receive_play_duration():
+    try:
+        from manim import LEFT, RIGHT, Scene, Square, tempconfig
+    except ImportError:
+        return
+
+    out: dict = {}
+
+    class S(Scene):
+        def construct(self):
+            sq = Square().shift(LEFT * 2)
+            sq.add_updater(lambda mob, dt: mob.shift(dt * RIGHT))
+            self.add(sq)
+            self.wait(1)
+            out["x"] = float(sq.get_center()[0])
+
+    cfg = {"dry_run": True, "write_to_movie": False, "disable_caching": True,
+           "verbosity": "ERROR", "progress_bar": "none", "preview": False}
+    with tempconfig(cfg):
+        with stage_fast_play_patches():
+            S().render()
+    assert abs(out["x"] - (-1.0)) < 0.05
+
+
 def test_discover_focus_binds_bare_focus_to_next_section():
     assert discover_focus_sections(FOCUS_SAMPLE, "Demo") == frozenset({"Gamma"})
 

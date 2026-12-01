@@ -254,8 +254,11 @@ def serve() -> None:
         if not line:
             continue
         response: dict[str, Any]
+        request: Any = None
         try:
             request = json.loads(line)
+            if not isinstance(request, dict):
+                raise ValueError("request must be a JSON object")
             req_id = request.get("id")
             method = request.get("method")
             params = request.get("params") or {}
@@ -263,9 +266,11 @@ def serve() -> None:
                 raise ValueError("method must be a string")
             result = _handle(method, params)
             response = {"id": req_id, "result": result}
-        except Exception as exc:  # noqa: BLE001 — boundary for RPC
+        except (Exception, SystemExit) as exc:  # noqa: BLE001 — boundary for RPC
+            # ``SystemExit``: user scene code calling ``sys.exit()`` must not
+            # take the warm worker down.
             response = {
-                "id": request.get("id") if "request" in locals() else None,
+                "id": request.get("id") if isinstance(request, dict) else None,
                 "error": {"message": str(exc)},
             }
         sys.stdout.write(json.dumps(response) + "\n")

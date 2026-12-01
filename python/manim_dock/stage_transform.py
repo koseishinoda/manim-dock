@@ -121,12 +121,6 @@ def section_name_at_line(source: str, scene_name: str, line: int) -> str | None:
     current: str | None = None
     for stmt in construct.body:
         name = _next_section_name(stmt)
-        if name is not None:
-            current = name
-            continue
-    current = None
-    for stmt in construct.body:
-        name = _next_section_name(stmt)
         if name is None:
             continue
         start = int(getattr(stmt, "lineno", 0) or 0)
@@ -251,34 +245,59 @@ def strip_prior_section_animations(
     return ast.unparse(tree)
 
 
+def _is_scene_like(node: ast.ClassDef) -> bool:
+    return node.name.startswith("Scene") or any(
+        isinstance(base, ast.Name) and base.id.endswith("Scene")
+        for base in node.bases
+    )
+
+
+def _droppable_scene_classes(tree: ast.Module, scene_name: str) -> set[str]:
+    """Sibling scene classes safe to drop: not ``scene_name`` nor any of its bases.
+
+    A shared in-file base (``class NyquistScene(Scene)`` / ``class Base(Scene)``)
+    matches the "scene-like" heuristic but the kept scene inherits from it —
+    dropping it would raise ``NameError`` at class creation.
+    """
+    classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+    keep: set[str] = {scene_name}
+    pending = [scene_name]
+    while pending:
+        node = classes.get(pending.pop())
+        if node is None:
+            continue
+        for base in node.bases:
+            # ``Base``, ``mod.Base`` and ``Generic[Base]`` all name a local class.
+            for sub in ast.walk(base):
+                if isinstance(sub, ast.Name) and sub.id in classes and sub.id not in keep:
+                    keep.add(sub.id)
+                    pending.append(sub.id)
+    return {
+        name
+        for name, node in classes.items()
+        if name not in keep and _is_scene_like(node)
+    }
+
+
 def strip_other_scene_classes(source: str, scene_name: str) -> str:
-    """Drop sibling ``Scene*`` class bodies from a temp Stage module."""
+    """Drop sibling ``Scene*`` class bodies from a temp Stage module.
+
+    Base classes of ``scene_name`` defined in the same file are kept.
+    """
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return source
     if not isinstance(tree, ast.Module):
         return source
-    new_body: list[ast.stmt] = []
-    dropped = False
-    for node in tree.body:
-        if (
-            isinstance(node, ast.ClassDef)
-            and node.name != scene_name
-            and (
-                node.name.startswith("Scene")
-                or any(
-                    isinstance(base, ast.Name) and base.id.endswith("Scene")
-                    for base in node.bases
-                )
-            )
-        ):
-            dropped = True
-            continue
-        new_body.append(node)
-    if not dropped:
+    drop = _droppable_scene_classes(tree, scene_name)
+    if not drop:
         return source
-    tree.body = new_body
+    tree.body = [
+        node
+        for node in tree.body
+        if not (isinstance(node, ast.ClassDef) and node.name in drop)
+    ]
     ast.fix_missing_locations(tree)
     return ast.unparse(tree)
 
@@ -300,6 +319,7 @@ def construct_prefix_index(
 
     header_bits: list[str] = [f"scene={scene_name}"]
     construct: ast.FunctionDef | None = None
+    dropped = _droppable_scene_classes(tree, scene_name)
     for node in tree.body:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             header_bits.append(ast.dump(node, include_attributes=False))
@@ -307,7 +327,27 @@ def construct_prefix_index(
             node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Assign, ast.AnnAssign)
         ):
             header_bits.append(ast.dump(node, include_attributes=False))
+        elif isinstance(node, ast.ClassDef) and node.name != scene_name:
+            # Helper / base classes the scene may use (sibling scenes excluded,
+            # matching ``strip_other_scene_classes``) — edits must bust the key.
+            if node.name not in dropped:
+                header_bits.append(ast.dump(node, include_attributes=False))
         elif isinstance(node, ast.ClassDef) and node.name == scene_name:
+            header_bits.append(
+                "bases:"
+                + ast.dump(
+                    ast.Tuple(
+                        elts=[*node.bases, *[k.value for k in node.keywords]],
+                        ctx=ast.Load(),
+                    ),
+                    include_attributes=False,
+                )
+                + "|deco:"
+                + ",".join(
+                    ast.dump(d, include_attributes=False)
+                    for d in node.decorator_list
+                )
+            )
             for item in node.body:
                 if _is_construct(item):
                     construct = item
@@ -398,16 +438,13 @@ def apply_animation_end_state(animation: object, scene: object) -> None:
         from manim.animation.animation import Wait  # type: ignore[import-not-found]
         from manim.animation.composition import (  # type: ignore[import-not-found]
             AnimationGroup,
-            Succession,
         )
         from manim.animation.creation import (  # type: ignore[import-not-found]
             Create,
             DrawBorderThenFill,
-            Uncreate,
-            Unwrite,
             Write,
         )
-        from manim.animation.fading import FadeIn, FadeOut  # type: ignore[import-not-found]
+        from manim.animation.fading import FadeIn  # type: ignore[import-not-found]
         from manim.animation.indication import Indicate  # type: ignore[import-not-found]
         from manim.animation.transform import (  # type: ignore[import-not-found]
             ApplyMethod,
@@ -421,54 +458,29 @@ def apply_animation_end_state(animation: object, scene: object) -> None:
         animation.clean_up_from_scene(scene)  # type: ignore[attr-defined]
         return
 
+    def run_real() -> None:
+        # Mirrors ``Scene.begin_animations`` + ``play`` tail: Succession /
+        # TransformMatching* / Circumscribe need ``_setup_scene`` before begin.
+        animation._setup_scene(scene)  # type: ignore[attr-defined]
+        animation.begin()  # type: ignore[attr-defined]
+        animation.finish()  # type: ignore[attr-defined]
+        animation.clean_up_from_scene(scene)  # type: ignore[attr-defined]
+
     if isinstance(animation, AnimationGroup):
         if _overrides_lifecycle(animation, AnimationGroup):
-            # e.g. TransformMatching*: clean_up_from_scene swaps mobjects.
-            animation.begin()
-            animation.finish()
-            animation.clean_up_from_scene(scene)  # type: ignore[attr-defined]
+            # e.g. TransformMatching*, Succession (Circumscribe, ...), Flash.
+            run_real()
             return
         for sub in animation.animations:
             apply_animation_end_state(sub, scene)
         if getattr(animation, "suspend_mobject_updating", False):
             animation.group.resume_updating()
         return
-    if isinstance(animation, Succession):
-        for sub in animation.animations:
-            apply_animation_end_state(sub, scene)
-        return
     if isinstance(animation, Wait):
         return
 
     animation._setup_scene(scene)  # type: ignore[attr-defined]
 
-    if isinstance(animation, Indicate):
-        return
-    if isinstance(animation, _MethodAnimation):
-        for item in animation.methods:
-            item.method.__func__(animation.mobject, *item.args, **item.kwargs)
-        return
-    if isinstance(animation, ApplyMethod) and not _overrides_lifecycle(
-        animation, ApplyMethod
-    ):
-        method = animation.method
-        args = list(animation.method_args)
-        if args and isinstance(args[-1], dict):
-            kwargs = args.pop()
-        else:
-            kwargs = {}
-        method.__func__(animation.mobject, *args, **kwargs)
-        return
-    if isinstance(animation, FadeIn):
-        return
-    if isinstance(animation, FadeOut):
-        scene.remove(animation.mobject)  # type: ignore[attr-defined]
-        return
-    if isinstance(animation, (Write, Create, DrawBorderThenFill)):
-        return
-    if isinstance(animation, (Uncreate, Unwrite)):
-        scene.remove(animation.mobject)  # type: ignore[attr-defined]
-        return
     # Transform subclasses that override begin()/clean_up_from_scene() (e.g.
     # FadeTransform, whose .mobject is a wrapper Group) cannot use the
     # become() shortcut: run Manim's real begin/finish/clean-up instead.
@@ -478,22 +490,69 @@ def apply_animation_end_state(animation: object, scene: object) -> None:
     if isinstance(animation, TransformFromCopy) or (
         isinstance(animation, Transform) and _overrides_lifecycle(animation, Transform)
     ):
-        animation.begin()
-        animation.finish()
+        animation.begin()  # type: ignore[attr-defined]
+        animation.finish()  # type: ignore[attr-defined]
         animation.clean_up_from_scene(scene)  # type: ignore[attr-defined]
         return
-    if isinstance(animation, Transform):
-        target = animation.create_target()
-        animation.target_mobject = target
-        if getattr(animation, "replace_mobject_with_target_in_scene", False):
-            scene.replace(animation.mobject, target)  # type: ignore[attr-defined]
-        else:
-            animation.mobject.become(target)
+
+    # Removers (FadeOut, Uncreate, Unwrite, Create/Write(remover=True),
+    # ShowPassingFlash, FocusOn, ...) end with the mobject gone. This must run
+    # before the Create/Write early-returns below: ``Uncreate`` subclasses
+    # ``Create`` and ``Unwrite`` subclasses ``Write``.
+    if animation.is_remover():  # type: ignore[attr-defined]
+        scene.remove(animation.mobject)  # type: ignore[attr-defined]
         return
+
+    if isinstance(animation, Indicate):
+        return
+    if isinstance(animation, _MethodAnimation):
+        for item in animation.methods:
+            item.method.__func__(animation.mobject, *item.args, **item.kwargs)
+        return
+    if isinstance(animation, ApplyMethod):
+        method = animation.method
+        args = list(animation.method_args)
+        if args and isinstance(args[-1], dict):
+            kwargs = args.pop()
+        else:
+            kwargs = {}
+        method.__func__(animation.mobject, *args, **kwargs)
+        return
+    if isinstance(animation, (FadeIn, Write, Create, DrawBorderThenFill)):
+        return
+    if isinstance(animation, Transform):
+        try:
+            target = animation.create_target()
+            animation.target_mobject = target
+            if getattr(animation, "replace_mobject_with_target_in_scene", False):
+                scene.replace(animation.mobject, target)  # type: ignore[attr-defined]
+            else:
+                animation.mobject.become(target)
+            return
+        except Exception:  # noqa: BLE001
+            # e.g. Group.become() cannot align mixed families (CyclicReplace /
+            # Swap): fall back to Manim's real lifecycle.
+            pass
 
     animation.begin()  # type: ignore[attr-defined]
     animation.finish()  # type: ignore[attr-defined]
     animation.clean_up_from_scene(scene)  # type: ignore[attr-defined]
+
+
+def _advance_updaters(scene: object, duration: float) -> None:
+    """Run mobject updaters once with the play's total ``dt``.
+
+    Real rendering feeds every frame's ``dt`` to updaters on mobjects that are
+    not being animated; skipping that (``dt=0``) left ``dt``-driven updaters
+    (``m.shift(dt * RIGHT)``) frozen at their start state.
+    """
+    animated: set[int] = set()
+    for anim in getattr(scene, "animations", None) or []:
+        mob = getattr(anim, "mobject", None)
+        if mob is not None:
+            animated.update(id(m) for m in mob.get_family())
+    for mob in list(scene.mobjects):  # type: ignore[attr-defined]
+        mob.update(0 if id(mob) in animated else duration)
 
 
 class stage_fast_play_patches:
@@ -525,7 +584,7 @@ class stage_fast_play_patches:
             assert scene.animations is not None  # type: ignore[attr-defined]
             for anim in scene.animations:  # type: ignore[attr-defined]
                 apply_animation_end_state(anim, scene)
-            scene.update_mobjects(0)  # type: ignore[attr-defined]
+            _advance_updaters(scene, float(scene.duration))  # type: ignore[attr-defined]
             self_renderer.static_image = None  # type: ignore[attr-defined]
             self_renderer.num_plays += 1  # type: ignore[attr-defined]
 

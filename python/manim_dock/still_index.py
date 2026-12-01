@@ -15,7 +15,10 @@ from typing import Any
 from manim_dock.snapshot import (
     SnapshotResult,
     _capture_inprocess,
+    _atomic_copy,
     _png_size,
+    maybe_prune_snapshot_cache,
+    touch_cached,
     inject_still_saves_and_early_exit,
     local_import_fingerprint,
     snapshot_at_line,
@@ -34,7 +37,7 @@ INDEXABLE_KINDS = frozenset({"play", "wait", "add", "next_section"})
 
 # Interactive ``still_get`` rebuilds beats on every cursor move; cache by
 # (path, scene, quality, source digest) so PNG hits stay cheap on long files.
-_BEATS_CACHE: OrderedDict[tuple[str, str, str, str], list["IndexBeat"]] = (
+_BEATS_CACHE: OrderedDict[tuple[str, str, str, str, str], list["IndexBeat"]] = (
     OrderedDict()
 )
 _BEATS_CACHE_MAX = 12
@@ -151,7 +154,10 @@ def build_index_beats(
     path = Path(file_path).resolve()
     src = _read_source(path, source)
     q = (quality or "l").strip().lower()
-    cache_key = (str(path), scene_name, q, _source_digest(src))
+    # Beat keys embed the local-import fingerprint: a helper-module edit must
+    # rebuild them even when the scene file itself is byte-identical.
+    imports = local_import_fingerprint(path, src)
+    cache_key = (str(path), scene_name, q, _source_digest(src), imports)
     cached = _BEATS_CACHE.get(cache_key)
     if cached is not None:
         _BEATS_CACHE.move_to_end(cache_key)
@@ -174,7 +180,6 @@ def build_index_beats(
         lines.append(end)
 
     prefixes = construct_prefix_canonical_many(src, scene_name, lines)
-    imports = local_import_fingerprint(path, src)
 
     beats: list[IndexBeat] = []
     for ev, start, end, section in events:
@@ -216,28 +221,6 @@ def _png_cached(cache_dir: Path, key: str) -> Path | None:
     if png.is_file() and png.stat().st_size > 0:
         return png
     return None
-
-
-def prune_orphan_stills(cache_dir: Path, beats: list[IndexBeat]) -> int:
-    """Delete content-addressed PNGs not referenced by the current beat ladder."""
-    keep = {b.cache_key for b in beats}
-    removed = 0
-    if not cache_dir.is_dir():
-        return 0
-    for png in cache_dir.glob("*.png"):
-        stem = png.stem
-        if len(stem) != 64:
-            continue
-        if any(c not in "0123456789abcdef" for c in stem):
-            continue
-        if stem in keep:
-            continue
-        try:
-            png.unlink()
-            removed += 1
-        except OSError:
-            continue
-    return removed
 
 
 def _counts(beats: list[IndexBeat], cache_dir: Path) -> tuple[int, int, int | None, str]:
@@ -376,6 +359,7 @@ def still_get(
         hit = _png_cached(root, key)
 
     if hit is not None:
+        touch_cached(hit)
         w, h = _png_size(hit)
         return StillGetResult(
             ok=True,
@@ -480,7 +464,16 @@ def capture_section_ladder(
     ordered = sorted(beats, key=lambda b: (b.source_line, b.ordinal))
     keep = ordered[0].section or ""
     until = ordered[-1].source_line
-    line_to_key = {b.source_line: b.cache_key for b in ordered}
+    # Several beats can end on the same line (``self.play(a); self.wait()``).
+    # The ladder saves once per line: capture under the first key, then alias
+    # the PNG to the rest so the section is not re-rendered by every fallback.
+    line_to_key: dict[int, str] = {}
+    line_twins: dict[int, list[str]] = {}
+    for b in ordered:
+        if b.source_line in line_to_key:
+            line_twins.setdefault(b.source_line, []).append(b.cache_key)
+        else:
+            line_to_key[b.source_line] = b.cache_key
     # Only body/anim strip when focus() marks this section — otherwise a
     # successful early still-save under body elision caches a preamble-only PNG.
     elide_ok = bool(
@@ -528,6 +521,16 @@ def capture_section_ladder(
         )
         if result is None:
             return 0, "", "manim not available in-process"
+        for line, twins in line_twins.items():
+            primary = _png_cached(root, line_to_key[line])
+            if primary is None:
+                continue
+            for twin_key in twins:
+                if _png_cached(root, twin_key) is None:
+                    try:
+                        _atomic_copy(primary, root / f"{twin_key}.png")
+                    except OSError:
+                        pass
         built = sum(
             1 for b in ordered if _png_cached(root, b.cache_key) is not None
         )
@@ -689,8 +692,7 @@ def still_index(
 
     cached, total, next_ord, section = _counts(beats, root)
     complete = total > 0 and cached >= total
-    if complete:
-        prune_orphan_stills(root, beats)
+    maybe_prune_snapshot_cache(root)
     return StillIndexResult(
         ok=True,
         path=str(path),

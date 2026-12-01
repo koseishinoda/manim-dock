@@ -20,15 +20,17 @@ import copy
 import hashlib
 import importlib.util
 import io
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any  # noqa: F401 — used by ladder still binder
 
-SNAPSHOT_VERSION = "v9-transform-from-copy"
+SNAPSHOT_VERSION = "v10-hardening"
 DEFAULT_TIMEOUT = 60
 EARLY_EXIT_IMPORT = "from manim.utils.exceptions import EndSceneEarlyException"
 
@@ -75,6 +77,20 @@ def _write_temp_render_source(
         Path(tmp_name).unlink(missing_ok=True)
         raise
     return Path(tmp_name)
+
+
+def _atomic_copy(src: Path, dest: Path) -> None:
+    """Copy ``src`` → ``dest`` so readers never see a half-written PNG.
+
+    Stage / the index test ``is_file() and st_size > 0`` on content-addressed
+    names; a plain copy can be observed mid-write and cached as a broken still.
+    """
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 @dataclass
@@ -199,17 +215,43 @@ def _top_level_import_roots(source: str) -> set[str]:
     return names
 
 
+_LOCAL_MODULES_MEMO: dict[
+    tuple[str, str],
+    tuple[dict[Path, tuple[int, int] | None], dict[str, Path]],
+] = {}
+_LOCAL_MODULES_MEMO_MAX = 32
+
+
+def _file_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size
+
+
 def local_project_modules(cwd: Path, source: str) -> dict[str, Path]:
     """Same-dir ``.py`` modules reachable from ``source`` (direct + transitive).
 
     Walks local imports only (``cwd / name.py``). Used for cache fingerprints
     and to evict stale modules from a warm ``manim_dock serve`` worker after
     ``shared.py`` / ``style.py`` / helper edits.
+
+    Memoized per ``(cwd, source)``: every Stage move needs this, and the walk
+    parses each helper. The memo is revalidated by ``stat`` of every candidate
+    file it looked at (including missing ones), so helper edits, new helper
+    files and helper-import changes are all noticed.
     """
     root = Path(cwd).resolve()
     if not root.is_dir():
         return {}
+    memo_key = (str(root), hashlib.sha1(source.encode("utf-8")).hexdigest())
+    memo = _LOCAL_MODULES_MEMO.get(memo_key)
+    if memo is not None and all(_file_sig(p) == sig for p, sig in memo[0].items()):
+        return dict(memo[1])
+
     found: dict[str, Path] = {}
+    checked: dict[Path, tuple[int, int] | None] = {}
     pending = list(_top_level_import_roots(source))
     seen_names: set[str] = set()
     while pending:
@@ -218,17 +260,23 @@ def local_project_modules(cwd: Path, source: str) -> dict[str, Path]:
             continue
         seen_names.add(name)
         candidate = root / f"{name}.py"
-        if not candidate.is_file():
+        sig = _file_sig(candidate)
+        checked[candidate] = sig
+        if sig is None or not candidate.is_file():
             continue
         found[name] = candidate
         try:
             helper_src = candidate.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             continue
         for child in _top_level_import_roots(helper_src):
             if child not in seen_names:
                 pending.append(child)
-    return found
+
+    _LOCAL_MODULES_MEMO[memo_key] = (checked, found)
+    while len(_LOCAL_MODULES_MEMO) > _LOCAL_MODULES_MEMO_MAX:
+        _LOCAL_MODULES_MEMO.pop(next(iter(_LOCAL_MODULES_MEMO)))
+    return dict(found)
 
 
 def evict_local_project_modules(cwd: Path, source: str) -> list[str]:
@@ -309,6 +357,92 @@ def snapshot_cache_key(
 
 def _default_cache_dir() -> Path:
     return Path(tempfile.gettempdir()) / "manim_dock_snapshots"
+
+
+CACHE_MAX_BYTES = 768 * 1024 * 1024
+CACHE_MAX_AGE_SECONDS = 30 * 24 * 3600
+_PRUNE_INTERVAL_SECONDS = 600
+_last_prune: dict[str, float] = {}
+
+
+def touch_cached(png: Path) -> None:
+    """Mark a still as recently used so pruning is LRU, not FIFO."""
+    try:
+        os.utime(png, None)
+    except OSError:
+        pass
+
+
+def _is_cache_png(path: Path) -> bool:
+    stem = path.stem
+    return len(stem) == 64 and all(c in "0123456789abcdef" for c in stem)
+
+
+def prune_snapshot_cache(
+    cache_dir: Path,
+    *,
+    max_bytes: int = CACHE_MAX_BYTES,
+    max_age: float = CACHE_MAX_AGE_SECONDS,
+    now: float | None = None,
+) -> int:
+    """Bound the shared still cache (LRU by mtime) and sweep stray temp files.
+
+    The cache directory is shared by every scene / file / project, so pruning
+    by "not in this scene's ladder" (the old behaviour) wiped other scenes'
+    stills; age + size caps never do. Returns the number of entries removed.
+    """
+    root = Path(cache_dir)
+    if not root.is_dir():
+        return 0
+    now = time.time() if now is None else now
+    removed = 0
+    entries: list[tuple[float, int, Path]] = []
+    try:
+        listing = list(os.scandir(root))
+    except OSError:
+        return 0
+    for entry in listing:
+        path = Path(entry.path)
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        if entry.is_dir(follow_symlinks=False):
+            if entry.name.startswith(".inproc_") and now - st.st_mtime > 3600:
+                shutil.rmtree(path, ignore_errors=True)
+                removed += 1
+            continue
+        if entry.name.startswith(".") and ".tmp" in entry.name:
+            if now - st.st_mtime > 3600:
+                path.unlink(missing_ok=True)
+                removed += 1
+            continue
+        if path.suffix == ".png" and _is_cache_png(path):
+            entries.append((st.st_mtime, st.st_size, path))
+    total = sum(size for _, size, _ in entries)
+    entries.sort()  # oldest first
+    for mtime, size, path in entries:
+        if now - mtime > max_age or total > max_bytes:
+            try:
+                path.unlink()
+            except OSError:
+                continue
+            total -= size
+            removed += 1
+    return removed
+
+
+def maybe_prune_snapshot_cache(cache_dir: Path) -> None:
+    """Rate-limited ``prune_snapshot_cache`` (cheap to call from hot paths)."""
+    key = str(cache_dir)
+    now = time.monotonic()
+    if now - _last_prune.get(key, -1e9) < _PRUNE_INTERVAL_SECONDS:
+        return
+    _last_prune[key] = now
+    try:
+        prune_snapshot_cache(Path(cache_dir))
+    except OSError:
+        pass
 
 
 def _png_size(png_path: Path) -> tuple[int | None, int | None]:
@@ -699,7 +833,8 @@ def _finish_cached_png(
     base: SnapshotResult, src_png: Path, cached_png: Path, *, engine: str
 ) -> SnapshotResult:
     try:
-        shutil.copy2(src_png, cached_png)
+        if src_png.resolve() != cached_png.resolve():
+            _atomic_copy(src_png, cached_png)
         png_path = cached_png
     except OSError:
         png_path = src_png
@@ -727,7 +862,12 @@ def _bind_ladder_still_saver(scene_cls: type, cache_dir: Path) -> None:
             renderer.static_image = None
             renderer.update_frame(self, ignore_skipping=True)
             image = renderer.camera.get_image()
-            image.save(str(dest))
+            tmp = cache_root / f".{key}.{os.getpid()}.tmp.png"
+            try:
+                image.save(str(tmp))
+                os.replace(tmp, dest)
+            finally:
+                tmp.unlink(missing_ok=True)
             return
         except Exception:
             pass
@@ -787,13 +927,20 @@ def _capture_inprocess(
             # ``sys.modules``. Evict before load so helper edits are picked up
             # (otherwise ImportError / stale stills after shared.py changes).
             evict_local_project_modules(write_cwd, transformed)
-            spec.loader.exec_module(module)
+            # Module-level ``print`` in user code must not corrupt the stdio
+            # RPC stream of ``manim_dock serve``.
+            import_buf = io.StringIO()
+            with contextlib.redirect_stdout(import_buf):
+                spec.loader.exec_module(module)
             scene_cls = getattr(module, scene_name, None)
             if scene_cls is None:
                 base.error = f"scene class not found after load: {scene_name}"
                 return base
             if ladder_cache_dir is not None:
                 _bind_ladder_still_saver(scene_cls, ladder_cache_dir)
+            # Fresh dir: ``_find_newest_png`` must never return a PNG left by an
+            # earlier (possibly failed) capture with the same key prefix.
+            shutil.rmtree(media_root, ignore_errors=True)
             media_root.mkdir(parents=True, exist_ok=True)
             # PNG under Dock cache; reuse project Tex/texts (avoid cold LaTeX).
             project_media = write_cwd / "media"
@@ -828,6 +975,9 @@ def _capture_inprocess(
                 except EndSceneEarlyException:
                     # Some Manim versions surface this; render usually catches it.
                     pass
+                except SystemExit as exc:
+                    # ``sys.exit()`` in user code must not kill the warm worker.
+                    raise RuntimeError(f"scene called sys.exit({exc.code!r})") from exc
             captured = log_buf.getvalue().strip()
             if captured:
                 base.log_tail = captured[-4000:]
@@ -849,18 +999,14 @@ def _capture_inprocess(
             base.error = f"PNG missing: {png}"
             return base
         return _finish_cached_png(base, src, cached_png, engine="inprocess")
-    except Exception as exc:  # noqa: BLE001 — surface to Stage
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 — surface to Stage
         base.error = f"in-process snapshot failed: {exc}"
         return base
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
-        # Keep media_root for debugging hard failures; prune empty trees lightly.
-        try:
-            if media_root.is_dir() and not any(media_root.rglob("*.png")):
-                shutil.rmtree(media_root, ignore_errors=True)
-        except OSError:
-            pass
+        # The PNG was copied into the cache; the scratch tree is pure waste.
+        shutil.rmtree(media_root, ignore_errors=True)
 
 
 def _capture_via_cli(
@@ -994,6 +1140,7 @@ def snapshot_at_line(
     )
     cache_root = Path(cache_dir) if cache_dir else _default_cache_dir()
     cache_root.mkdir(parents=True, exist_ok=True)
+    maybe_prune_snapshot_cache(cache_root)
     cached_png = cache_root / f"{key}.png"
 
     base = SnapshotResult(
@@ -1006,6 +1153,7 @@ def snapshot_at_line(
     )
 
     if cached_png.is_file() and cached_png.stat().st_size > 0:
+        touch_cached(cached_png)
         w, h = _png_size(cached_png)
         base.ok = True
         base.cached = True
@@ -1076,7 +1224,7 @@ def snapshot_at_line(
             if src_png.resolve() == cached_png.resolve():
                 return
             if src_png.is_file():
-                cached_png.write_bytes(src_png.read_bytes())
+                _atomic_copy(src_png, cached_png)
         except OSError:
             pass
 

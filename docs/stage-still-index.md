@@ -1,6 +1,6 @@
 # Stage still index (design)
 
-**Status:** P0 + P1 + section render + P3 play fast-forward landed; interactive warm-worker fix (`v0.2.17`)  
+**Status:** P0 + P1 + section render + P3 play fast-forward landed; interactive warm-worker fix (`v0.2.18`)  
 
 **Problem:** Stage/`snapshot_at_line` is O(construct prefix). On long educational scenes this is the interactive bottleneck.  
 **Fixture:** `Nyquist_Stability_Criteria` / `scene3_assemble.py` → `Scene3_Nyquist_ArgumentPos` (ManimCE 0.19.2).
